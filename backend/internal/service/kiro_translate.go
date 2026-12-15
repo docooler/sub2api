@@ -99,12 +99,39 @@ func translateClaudeMessage(m antigravity.ClaudeMessage) kiro.UnifiedMessage {
 				"tool_use_id": b.ToolUseID,
 				"content":     toolResultContentToString(b.Content),
 			})
+			// Kiro's toolResults carry text only: pictures a tool returned (a
+			// screenshot) go with the message's own images, or the model never
+			// sees them.
+			textBlocks = append(textBlocks, toolResultImageBlocks(b.Content)...)
 		}
 	}
 	if len(textBlocks) > 0 {
 		um.Content = textBlocks
 	}
 	return um
+}
+
+// toolResultImageBlocks 取出 tool_result 的 content 中的 base64 图片块。
+func toolResultImageBlocks(raw json.RawMessage) []map[string]any {
+	var blocks []antigravity.ContentBlock
+	if len(raw) == 0 || json.Unmarshal(raw, &blocks) != nil {
+		return nil
+	}
+	var out []map[string]any
+	for _, b := range blocks {
+		if b.Type != "image" || b.Source == nil {
+			continue
+		}
+		out = append(out, map[string]any{
+			"type": "image",
+			"source": map[string]any{
+				"type":       b.Source.Type,
+				"media_type": b.Source.MediaType,
+				"data":       b.Source.Data,
+			},
+		})
+	}
+	return out
 }
 
 // toolResultContentToString 把 tool_result 的 content（string 或 块数组）规整为字符串。
