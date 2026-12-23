@@ -4,11 +4,12 @@ kiro_model_sync — 半自动同步 Kiro 可用模型到 sub2api 账号的 model
 
 背景
 ====
-native sub2api 走 runtime.*.kiro.dev 端点，该端点不提供 ListAvailableModels，
-因此无法"列出"模型。本脚本改用 **探测(probe)** 方式：对一批候选 modelId 各发
-一个极小的 generateAssistantResponse 请求，能正常出流(200)的即视为可用，返回
-INVALID_MODEL_ID 的即不可用。把新发现的可用模型写进各 kiro 账号的
+优先调用 management.*.kiro.dev/ListAvailableModels 读取上游模型目录，目录里的模型
+即视为可用（EXCLUDED_MODELS 除外）。目录读取失败时退回 **探测(probe)** 方式：对一批
+候选 modelId 各发一个极小的 generateAssistantResponse 请求，能正常出流(200)的即视为
+可用，返回 INVALID_MODEL_ID 的即不可用。把新发现的可用模型写进各 kiro 账号的
 credentials.model_mapping，并投递 scheduler_outbox 事件触发调度器重建。
+只新增、不删除：上游下架的模型不会自动从 mapping 移除。
 
 - /v1/models 和调度器的账号可用性都从 model_mapping 的 key 生成，所以写进去即生效。
 - 探测只读取响应前 256 字节即断开，尽量少生成、少耗额度。
@@ -32,6 +33,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # ---- 环境相关默认值（按需用命令行覆盖）----------------------------------------
@@ -59,6 +61,12 @@ CLAUDE_MINORS = [None, 1, 2, 3, 4, 5, 6, 7, 8, 9]
 # 无 thinking 变体。internal(点号) 与 exposed 同名，另加全横线别名。
 GPT_VERSIONS = ["5.4", "5.6", "5.7", "6.0"]
 GPT_TIERS = ["sol", "terra", "luna"]
+# 不符合上述 version×tier 组合的 GPT 型号，仅供探测兜底使用。
+GPT_EXTRA = ["gpt-6-luna", "gpt-6.2-astra"]
+
+# 上游目录里有、但不自动同步的模型（要启用就从这里删掉）。
+# auto 是上游自动选模型，不对外提供。
+EXCLUDED_MODELS = {"auto"}
 
 # 开源模型命名不规则(如 deepseek 前缀 v)，无法从版本号推导，手工维护候选。
 # 形如 exposed -> internal
@@ -71,6 +79,8 @@ OPEN_MODELS = {
     "minimax-m2.5": "minimax-m2.5",
     "minimax-m3": "minimax-m3",
     "qwen3-coder-next": "qwen3-coder-next",
+    "grok-4.7": "grok-4.7",
+    "amazon-ergo": "amazon-ergo",
 }
 
 
@@ -93,8 +103,24 @@ def build_candidates():
             internal = f"gpt-{ver}-{tier}"
             out[internal] = internal
             out[internal.replace(".", "-")] = internal
+    for internal in GPT_EXTRA:
+        out.update(exposed_names(internal))
     out.update(OPEN_MODELS)
     return out
+
+
+def exposed_names(internal):
+    """上游 modelId -> {exposed_id: internal_id}，命名约定与 build_candidates 一致。"""
+    for exposed, known in OPEN_MODELS.items():
+        if known == internal:
+            return {exposed: internal}
+    if internal.startswith("claude-"):
+        return {internal.replace(".", "-"): internal}
+    if internal.startswith("gpt-"):
+        return {internal: internal, internal.replace(".", "-"): internal}
+    if internal.startswith("deepseek-") and internal[9:10].isdigit():
+        return {f"deepseek-v{internal[9:]}": internal}
+    return {internal: internal}
 
 
 def thinking_variant(exposed, internal):
@@ -269,6 +295,43 @@ def apply_changes(acc, new_pairs, args):
     psql(sql, args)
 
 
+# ---- 上游模型目录 --------------------------------------------------------------
+def fetch_catalog(acc):
+    """返回上游目录的 modelId 列表；任何失败（含空目录）都抛异常，由调用方兜底。"""
+    ids, next_token = [], None
+    for _ in range(20):
+        query = {"origin": "AI_EDITOR", "profileArn": acc["arn"]}
+        if next_token:
+            query["nextToken"] = next_token
+        url = (f"https://management.{acc['region']}.kiro.dev/ListAvailableModels?"
+               + urllib.parse.urlencode(query))
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {acc['token']}"})
+        with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT) as r:
+            data = json.load(r)
+        ids += [m["modelId"] for m in data.get("models") or [] if m.get("modelId")]
+        next_token = data.get("nextToken")
+        if not next_token:
+            break
+    if not ids:
+        raise RuntimeError("目录为空")
+    return ids
+
+
+def fetch_catalog_with_refresh(acc, args):
+    """读取目录；遇 401/403 强制刷新 token 重试一次。失败返回 None。"""
+    try:
+        try:
+            return fetch_catalog(acc)
+        except urllib.error.HTTPError as e:
+            if e.code not in (401, 403):
+                raise
+            ensure_fresh_token(acc, args, force=True)
+            return fetch_catalog(acc)
+    except Exception as e:
+        print(f"[warn] 读取上游模型目录失败，退回探测方式: {e}", file=sys.stderr)
+        return None
+
+
 # ---- 探测 ----------------------------------------------------------------------
 def probe(internal_id, token, arn, region):
     """返回 'valid' / 'invalid' / 'error:...'。只读前 256 字节即断开。"""
@@ -334,6 +397,7 @@ def save_state(state):
 def main():
     ap = argparse.ArgumentParser(description="同步 Kiro 可用模型到 sub2api model_mapping")
     ap.add_argument("--dry-run", action="store_true", help="只探测并打印，不写库")
+    ap.add_argument("--probe-only", action="store_true", help="不读上游目录，强制使用探测方式")
     ap.add_argument("--recheck-invalid-after", type=int, default=7 * 24 * 3600,
                     help="距上次判定 invalid 超过该秒数才重探（默认 7 天；0=每次都探）")
     ap.add_argument("--pg-container", default=PG_CONTAINER)
@@ -346,7 +410,29 @@ def main():
         sys.exit("没有 active 的 kiro 账号")
     print(f"发现 {len(accounts)} 个 kiro 账号: {[a['id'] for a in accounts]}")
 
-    candidates = build_candidates()
+    probe_acc = accounts[0]  # 同 profile 共享可用性，用首个账号查询/探测
+    ensure_fresh_token(probe_acc, args)
+
+    catalog = None if args.probe_only else fetch_catalog_with_refresh(probe_acc, args)
+    if catalog is not None:
+        print(f"上游目录 {len(catalog)} 个模型: {', '.join(catalog)}")
+        skipped = [m for m in catalog if m in EXCLUDED_MODELS]
+        if skipped:
+            print(f"按 EXCLUDED_MODELS 跳过: {', '.join(skipped)}")
+        candidates = {}
+        for internal in catalog:
+            if internal not in EXCLUDED_MODELS:
+                candidates.update(exposed_names(internal))
+        valid_internal = set(candidates.values())
+    else:
+        candidates = build_candidates()
+        valid_internal = probe_candidates(candidates, accounts, probe_acc, args)
+
+    sync_accounts(accounts, candidates, valid_internal, args)
+
+
+def probe_candidates(candidates, accounts, probe_acc, args):
+    """兜底：逐个探测候选，返回可用的 internal_id 集合，并更新状态文件。"""
     # 各账号 mapping 已有的 exposed key（已知可用，跳过探测）。
     known_exposed = set()
     for a in accounts:
@@ -355,8 +441,6 @@ def main():
     state = load_state()
     now = int(time.time())
     probe_cache = {}   # internal_id -> 'valid'/'invalid'
-    probe_acc = accounts[0]  # 同 profile 共享可用性，用首个账号探测
-    ensure_fresh_token(probe_acc, args)
 
     # 需要探测的 = 候选里、尚未出现在任何账号 mapping、且没被近期判定 invalid 的。
     to_probe = {}
@@ -387,8 +471,13 @@ def main():
         print(f"  {flag} {internal:<28} {res}")
         time.sleep(PROBE_DELAY)
 
-    valid_internal = {i for i, r in probe_cache.items() if r == "valid"}
+    if not args.dry_run:
+        save_state(state)
+    return {i for i, r in probe_cache.items() if r == "valid"}
 
+
+def sync_accounts(accounts, candidates, valid_internal, args):
+    """把可用模型补进各账号 mapping（只新增）。"""
     # 逐账号计算需要补的 pairs（含 -thinking 变体）。
     total_changes = 0
     for acc in accounts:
@@ -410,9 +499,6 @@ def main():
         if not args.dry_run:
             apply_changes(acc, new_pairs, args)
             print(f"  已写入并触发调度器 (group_ids={acc['group_ids']})")
-
-    if not args.dry_run:
-        save_state(state)
 
     if total_changes == 0:
         print("\n无新增模型，mapping 已是最新。")
